@@ -4,38 +4,213 @@ vim.lsp.config("*", {
   capabilities = require("blink.cmp").get_lsp_capabilities(),
 })
 
--- clangd: the build runs inside Docker, so compile_commands.json / compile_flags.txt
--- are rooted at /workspace. --path-mappings rewrites the URIs of the LSP messages so
--- that clangd looks the local files up under the Docker root and answers with local
--- paths again.
+-- clangd: the firmware is built inside Docker, so the generated
+-- compile_commands.json refers to /workspace and to compilers that do not exist
+-- on the host. Merge every database the build left behind into a host-usable
+-- copy under the cache directory and point clangd at that instead.
 local clangd_docker_root = "/workspace"
 
-local function clangd_needs_path_mapping(root)
-  for _, name in ipairs({ "compile_commands.json", "compile_flags.txt" }) do
-    local file = io.open(root .. "/" .. name, "r")
-    if file then
-      local head = file:read(64 * 1024) or ""
-      file:close()
-      if head:find(clangd_docker_root .. "/", 1, true) then
-        return true
+-- Where the Docker build leaves its databases, relative to the project root
+local clangd_cdb_globs = {
+  "build/compile_commands.json",
+  "build/*/compile_commands.json",
+  "*/build/compile_commands.json",
+  "*/build/*/compile_commands.json",
+}
+
+-- Drivers substituted for a project root, as a --query-driver argument
+local clangd_drivers = {}
+
+local function clangd_cache_dir(root)
+  return vim.fs.joinpath(vim.fn.stdpath("cache"), "clangd-cdb", (root:gsub("%W", "_")))
+end
+
+local function clangd_host_path(path, root)
+  return (path:gsub(vim.pesc(clangd_docker_root), function()
+    return root
+  end))
+end
+
+-- Docker compiler path to the equivalent one installed on the host
+local function clangd_host_driver(driver, drivers)
+  local host = driver
+  if not vim.uv.fs_stat(host) then
+    host = vim.fn.exepath(vim.fs.basename(driver))
+    if host == "" then
+      return driver
+    end
+  end
+  host = vim.uv.fs_realpath(host) or host
+  drivers[host] = true
+  return host
+end
+
+local function clangd_localize(entry, root, drivers)
+  entry.directory = clangd_host_path(entry.directory, root)
+  entry.file = clangd_host_path(entry.file, root)
+  if entry.output then
+    entry.output = clangd_host_path(entry.output, root)
+  end
+  if entry.arguments then
+    for i, argument in ipairs(entry.arguments) do
+      entry.arguments[i] = clangd_host_path(argument, root)
+    end
+    entry.arguments[1] = clangd_host_driver(entry.arguments[1], drivers)
+  elseif entry.command then
+    local driver, rest = clangd_host_path(entry.command, root):match("^(%S+)(.*)$")
+    entry.command = clangd_host_driver(driver, drivers) .. rest
+  end
+end
+
+local function clangd_cmake_cache(build_dir, root)
+  local values = {}
+  local handle = io.open(vim.fs.joinpath(build_dir, "CMakeCache.txt"), "r")
+  if not handle then
+    return values
+  end
+  for line in handle:lines() do
+    local key, value = line:match("^([%w_]+):[%w_]+=(.*)$")
+    if key then
+      values[key] = clangd_host_path(value, root)
+    end
+  end
+  handle:close()
+  return values
+end
+
+-- The Docker build copies a sketch into <target>/src before compiling, so the
+-- database only ever mentions the copy. Clone those entries back onto the sketch
+-- directory that is actually edited, otherwise clangd interpolates the flags of
+-- some unrelated C translation unit for the files in there.
+local function clangd_sketch_entry(entry, copy_dir, sketch_dir)
+  if entry.file:sub(1, #copy_dir + 1) ~= copy_dir .. "/" then
+    return nil
+  end
+
+  local clone = vim.deepcopy(entry)
+  clone.file = sketch_dir .. clone.file:sub(#copy_dir + 1)
+
+  local function retarget(text)
+    return (text:gsub(vim.pesc(entry.file), function()
+      return clone.file
+    end))
+  end
+
+  if clone.arguments then
+    for i, argument in ipairs(clone.arguments) do
+      clone.arguments[i] = retarget(argument)
+    end
+    table.insert(clone.arguments, 2, "-I" .. sketch_dir)
+  elseif clone.command then
+    local driver, rest = retarget(clone.command):match("^(%S+)(.*)$")
+    clone.command = driver .. " -I" .. sketch_dir .. rest
+  end
+  return clone
+end
+
+-- Returns the directory holding the host-local database and its --query-driver
+-- list, or nil when the project has no Docker-built database
+local function clangd_sync_cdb(root)
+  if not root then
+    return nil
+  end
+
+  local sources = {}
+  for _, glob in ipairs(clangd_cdb_globs) do
+    vim.list_extend(sources, vim.fn.glob(vim.fs.joinpath(root, glob), false, true))
+  end
+  if vim.tbl_isempty(sources) then
+    return nil
+  end
+
+  local out_dir = clangd_cache_dir(root)
+  local out_file = vim.fs.joinpath(out_dir, "compile_commands.json")
+  local out_stat = vim.uv.fs_stat(out_file)
+
+  local newest = 0
+  for _, source in ipairs(sources) do
+    local stat = vim.uv.fs_stat(source)
+    newest = math.max(newest, stat and stat.mtime.sec or 0)
+  end
+  if out_stat and out_stat.mtime.sec >= newest and clangd_drivers[root] then
+    return out_dir, clangd_drivers[root]
+  end
+
+  local merged, seen, drivers = {}, {}, {}
+  for _, source in ipairs(sources) do
+    local handle = io.open(source, "r")
+    if handle then
+      local ok, database = pcall(vim.json.decode, handle:read("*a"))
+      handle:close()
+      if ok and type(database) == "table" then
+        local cache = clangd_cmake_cache(vim.fs.dirname(source), root)
+        local copy_dir = cache.CMAKE_HOME_DIRECTORY and vim.fs.joinpath(cache.CMAKE_HOME_DIRECTORY, "src")
+        local sketch_dir = cache.APP_SOURCE_DIR ~= copy_dir and cache.APP_SOURCE_DIR or nil
+
+        for _, entry in ipairs(database) do
+          clangd_localize(entry, root, drivers)
+          local clone = sketch_dir and clangd_sketch_entry(entry, copy_dir, sketch_dir)
+          for _, candidate in ipairs({ entry, clone }) do
+            if not seen[candidate.file] then
+              seen[candidate.file] = true
+              table.insert(merged, candidate)
+            end
+          end
+        end
       end
     end
   end
-  return false
+  if vim.tbl_isempty(merged) then
+    return nil
+  end
+
+  vim.fn.mkdir(out_dir, "p")
+  local out = assert(io.open(out_file, "w"))
+  out:write(vim.json.encode(merged))
+  out:close()
+
+  clangd_drivers[root] = table.concat(vim.tbl_keys(drivers), ",")
+  return out_dir, clangd_drivers[root]
 end
 
 vim.lsp.config("clangd", {
+  -- vim.fs.root() tries the markers in order, so the project-defining ones must
+  -- come first: a global ~/.clang-format would otherwise make $HOME the root
+  root_markers = {
+    ".clangd",
+    "compile_commands.json",
+    "compile_flags.txt",
+    ".git",
+    ".clang-tidy",
+    ".clang-format",
+    "configure.ac",
+  },
   cmd = function(dispatchers, config)
     local cmd = { "clangd", "--background-index", "--clang-tidy" }
-    local root = config.root_dir
-    if root and root ~= clangd_docker_root and clangd_needs_path_mapping(root) then
-      table.insert(cmd, ("--path-mappings=%s=%s"):format(root, clangd_docker_root))
+    local cdb_dir, drivers = clangd_sync_cdb(config.root_dir)
+    if cdb_dir then
+      table.insert(cmd, "--compile-commands-dir=" .. cdb_dir)
+      if drivers ~= "" then
+        table.insert(cmd, "--query-driver=" .. drivers)
+      end
     end
     return vim.lsp.rpc.start(cmd, dispatchers, {
       cwd = config.cmd_cwd,
       env = config.cmd_env,
       detached = config.detached,
     })
+  end,
+})
+
+-- clangd re-reads the database once the file changes, so refreshing the copy is
+-- enough to pick up a build that ran outside Neovim
+vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter" }, {
+  desc = "Refresh the host-local clangd compilation database",
+  callback = function(event)
+    local client = vim.lsp.get_clients({ bufnr = event.buf, name = "clangd" })[1]
+    if client then
+      clangd_sync_cdb(client.config.root_dir)
+    end
   end,
 })
 
