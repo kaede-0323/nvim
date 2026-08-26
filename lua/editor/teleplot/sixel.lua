@@ -237,11 +237,11 @@ end
 -- passthrough where the coordinates belong to the whole terminal and a wider
 -- clear would blank the other panes.
 local function erase_rect(rect)
-  local out = { ESC .. "7" }
+  local out = { ESC .. "s" }
   for row = 0, rect.rows - 1 do
     out[#out + 1] = string.format(ESC .. "[%d;%dH" .. ESC .. "[%dX", rect.row + row, rect.column, rect.cols)
   end
-  out[#out + 1] = ESC .. "8"
+  out[#out + 1] = ESC .. "u"
   write(table.concat(out))
 end
 
