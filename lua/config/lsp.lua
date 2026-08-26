@@ -18,11 +18,43 @@ local clangd_cdb_globs = {
   "*/build/*/compile_commands.json",
 }
 
--- Drivers substituted for a project root, as a --query-driver argument
-local clangd_drivers = {}
+-- Include roots the project maintains by hand for VS Code. They reach the
+-- headers no database mentions, and are the only description of the build
+-- before a first Docker build has run.
+local clangd_vscode_config = ".vscode/c_cpp_properties.json"
+
+-- Per project root: database directory, --query-driver value and output path
+local clangd_projects = {}
+
+-- vim.fs.root() tries the markers in order, so the project-defining ones must
+-- come first: a global ~/.clang-format would otherwise make $HOME the root
+local clangd_root_markers = {
+  ".clangd",
+  "compile_commands.json",
+  "compile_flags.txt",
+  ".git",
+  ".clang-tidy",
+  ".clang-format",
+  "configure.ac",
+}
 
 local function clangd_cache_dir(root)
   return vim.fs.joinpath(vim.fn.stdpath("cache"), "clangd-cdb", (root:gsub("%W", "_")))
+end
+
+local function clangd_read_json(path)
+  local handle = io.open(path, "r")
+  if not handle then
+    return nil
+  end
+  local text = handle:read("*a")
+  handle:close()
+  local ok, value = pcall(vim.json.decode, text)
+  if not ok then
+    -- VS Code tolerates comments in its configuration files, vim.json does not
+    ok, value = pcall(vim.json.decode, (text:gsub("\n%s*//[^\n]*", "\n")))
+  end
+  return ok and value or nil
 end
 
 local function clangd_host_path(path, root)
@@ -78,38 +110,90 @@ local function clangd_cmake_cache(build_dir, root)
   return values
 end
 
--- The Docker build copies a sketch into <target>/src before compiling, so the
--- database only ever mentions the copy. Clone those entries back onto the sketch
--- directory that is actually edited, otherwise clangd interpolates the flags of
--- some unrelated C translation unit for the files in there.
-local function clangd_sketch_entry(entry, copy_dir, sketch_dir)
-  if entry.file:sub(1, #copy_dir + 1) ~= copy_dir .. "/" then
-    return nil
+-- Returns the project include roots and the board macros of the VS Code
+-- configuration. Roots outside the project belong to the host toolchain, and a
+-- cross compiler ships its own, so passing those on would shadow the right ones.
+local function clangd_vscode_args(root)
+  local config = clangd_read_json(vim.fs.joinpath(root, clangd_vscode_config))
+  local entry = config and config.configurations and config.configurations[1]
+  if not entry then
+    return {}, {}
   end
 
-  local clone = vim.deepcopy(entry)
-  clone.file = sketch_dir .. clone.file:sub(#copy_dir + 1)
-
-  local function retarget(text)
-    return (text:gsub(vim.pesc(entry.file), function()
-      return clone.file
-    end))
+  local function expand(path)
+    return (
+      path
+        :gsub("%${workspaceFolder}", function()
+          return root
+        end)
+        :gsub("/%*%*$", "")
+        :gsub("/$", "")
+    )
   end
 
-  if clone.arguments then
-    for i, argument in ipairs(clone.arguments) do
-      clone.arguments[i] = retarget(argument)
+  local includes, defines = {}, {}
+  for _, path in ipairs(entry.includePath or {}) do
+    path = expand(path)
+    local inside = path == root or path:sub(1, #root + 1) == root .. "/"
+    if inside and vim.uv.fs_stat(path) then
+      table.insert(includes, "-I" .. path)
     end
-    table.insert(clone.arguments, 2, "-I" .. sketch_dir)
-  elseif clone.command then
-    local driver, rest = retarget(clone.command):match("^(%S+)(.*)$")
-    clone.command = driver .. " -I" .. sketch_dir .. rest
   end
-  return clone
+  for _, define in ipairs(entry.defines or {}) do
+    table.insert(defines, "-D" .. define)
+  end
+  return includes, defines
 end
 
--- Returns the directory holding the host-local database and its --query-driver
--- list, or nil when the project has no Docker-built database
+-- A sketch selects its board by including <target>/target_handler.h, so prefer
+-- the database of that target when several builds copied a sketch of this name
+local function clangd_sketch_target(file)
+  local handle = io.open(file, "r")
+  if not handle then
+    return nil
+  end
+  local text = handle:read(8192) or ""
+  handle:close()
+  return text:match("#%s*include%s*<([%w_]+)/target_handler%.h>")
+end
+
+local function clangd_sketch_template(candidates, target)
+  for _, candidate in ipairs(candidates) do
+    if candidate.target == target then
+      return candidate.entry
+    end
+  end
+  return candidates[1] and candidates[1].entry
+end
+
+-- The Docker build copies a sketch into <target>/src before compiling, so the
+-- database only ever mentions the copy. Rebuild its command for the sketch
+-- directory that is actually edited: left to interpolate, clangd reuses the
+-- copied sketch's -I list, and a sketch local header such as config.h then
+-- resolves to whichever sketch was built last instead of the neighbouring file.
+local function clangd_sketch_entry(template, file, sketch_dir, drop, extra)
+  local flags = template.arguments and vim.deepcopy(template.arguments)
+    or vim.split(template.command, "%s+", { trimempty = true })
+
+  local entry = { directory = template.directory, file = file, arguments = {} }
+  for index, flag in ipairs(flags) do
+    flag = (flag:gsub(vim.pesc(template.file), function()
+      return file
+    end))
+    if index == 1 then
+      -- ahead of every other -I, so the sketch sees its own headers first
+      vim.list_extend(entry.arguments, { flag, "-I" .. sketch_dir })
+    elseif not drop[flag] then
+      table.insert(entry.arguments, flag)
+    end
+  end
+  -- last, so they only ever add a root the build itself does not know about
+  vim.list_extend(entry.arguments, extra)
+  return entry
+end
+
+-- Returns the clangd settings of the project, or nil when neither a database
+-- nor a VS Code configuration describes it
 local function clangd_sync_cdb(root)
   if not root then
     return nil
@@ -119,79 +203,145 @@ local function clangd_sync_cdb(root)
   for _, glob in ipairs(clangd_cdb_globs) do
     vim.list_extend(sources, vim.fn.glob(vim.fs.joinpath(root, glob), false, true))
   end
-  if vim.tbl_isempty(sources) then
+
+  local newest = 0
+  for _, input in ipairs(vim.list_extend({ vim.fs.joinpath(root, clangd_vscode_config) }, sources)) do
+    local stat = vim.uv.fs_stat(input)
+    newest = math.max(newest, stat and stat.mtime.sec or 0)
+  end
+  if newest == 0 then
     return nil
   end
 
-  local out_dir = clangd_cache_dir(root)
-  local out_file = vim.fs.joinpath(out_dir, "compile_commands.json")
-  local out_stat = vim.uv.fs_stat(out_file)
-
-  local newest = 0
-  for _, source in ipairs(sources) do
-    local stat = vim.uv.fs_stat(source)
-    newest = math.max(newest, stat and stat.mtime.sec or 0)
-  end
-  if out_stat and out_stat.mtime.sec >= newest and clangd_drivers[root] then
-    return out_dir, clangd_drivers[root]
+  local cached = clangd_projects[root]
+  local cached_stat = cached and vim.uv.fs_stat(cached.output)
+  if cached_stat and cached_stat.mtime.sec >= newest then
+    return cached
   end
 
-  local merged, seen, drivers = {}, {}, {}
+  local databases, copies, drivers = {}, {}, {}
   for _, source in ipairs(sources) do
-    local handle = io.open(source, "r")
-    if handle then
-      local ok, database = pcall(vim.json.decode, handle:read("*a"))
-      handle:close()
-      if ok and type(database) == "table" then
-        local cache = clangd_cmake_cache(vim.fs.dirname(source), root)
-        local copy_dir = cache.CMAKE_HOME_DIRECTORY and vim.fs.joinpath(cache.CMAKE_HOME_DIRECTORY, "src")
-        local sketch_dir = cache.APP_SOURCE_DIR ~= copy_dir and cache.APP_SOURCE_DIR or nil
+    local database = clangd_read_json(source)
+    if type(database) == "table" then
+      local home = clangd_cmake_cache(vim.fs.dirname(source), root).CMAKE_HOME_DIRECTORY
+      local copy_dir = home and vim.fs.joinpath(home, "src")
+      if copy_dir then
+        copies[copy_dir] = true
+      end
+      table.insert(databases, {
+        entries = database,
+        copy_dir = copy_dir,
+        target = home and vim.fs.basename(home),
+      })
+    end
+  end
 
-        for _, entry in ipairs(database) do
-          clangd_localize(entry, root, drivers)
-          local clone = sketch_dir and clangd_sketch_entry(entry, copy_dir, sketch_dir)
-          for _, candidate in ipairs({ entry, clone }) do
-            if not seen[candidate.file] then
-              seen[candidate.file] = true
-              table.insert(merged, candidate)
-            end
-          end
-        end
+  local includes, defines = clangd_vscode_args(root)
+  local merged, seen, templates = {}, {}, {}
+  for _, database in ipairs(databases) do
+    local copy_dir = database.copy_dir
+    for _, entry in ipairs(database.entries) do
+      clangd_localize(entry, root, drivers)
+      if not seen[entry.file] then
+        seen[entry.file] = true
+        table.insert(merged, entry)
+      end
+      if copy_dir and entry.file:sub(1, #copy_dir + 1) == copy_dir .. "/" then
+        local name = entry.file:sub(#copy_dir + 2)
+        templates[name] = templates[name] or {}
+        table.insert(templates[name], { entry = entry, target = database.target })
       end
     end
   end
+
+  local sketches, drop = {}, {}
+  for copy_dir in pairs(copies) do
+    drop["-I" .. copy_dir] = true
+  end
+  for name in pairs(templates) do
+    for _, file in ipairs(vim.fn.glob(vim.fs.joinpath(root, "**", name), false, true)) do
+      local sketch_dir = file:sub(1, #file - #name - 1)
+      if not copies[sketch_dir] and not seen[file] then
+        table.insert(sketches, { file = file, dir = sketch_dir, name = name })
+        drop["-I" .. sketch_dir] = true
+      end
+    end
+  end
+  for _, sketch in ipairs(sketches) do
+    local template = clangd_sketch_template(templates[sketch.name], clangd_sketch_target(sketch.file))
+    if template then
+      table.insert(merged, clangd_sketch_entry(template, sketch.file, sketch.dir, drop, includes))
+    end
+  end
+
+  -- clangd reads compile_commands.json from the directory it is pointed at, and
+  -- falls back to the compile_flags.txt there. The VS Code roots go into that
+  -- fallback: before a first build they are all the project has to offer.
+  local out_dir = clangd_cache_dir(root)
+  local project = { dir = out_dir, drivers = table.concat(vim.tbl_keys(drivers), ",") }
+  local contents
   if vim.tbl_isempty(merged) then
-    return nil
+    project.output = vim.fs.joinpath(out_dir, "compile_flags.txt")
+    contents = table.concat(vim.list_extend(vim.deepcopy(includes), defines), "\n")
+  else
+    project.output = vim.fs.joinpath(out_dir, "compile_commands.json")
+    contents = vim.json.encode(merged)
   end
 
   vim.fn.mkdir(out_dir, "p")
-  local out = assert(io.open(out_file, "w"))
-  out:write(vim.json.encode(merged))
+  for _, name in ipairs({ "compile_commands.json", "compile_flags.txt" }) do
+    local file = vim.fs.joinpath(out_dir, name)
+    if file ~= project.output then
+      os.remove(file)
+    end
+  end
+  local out = assert(io.open(project.output, "w"))
+  out:write(contents)
   out:close()
 
-  clangd_drivers[root] = table.concat(vim.tbl_keys(drivers), ",")
-  return out_dir, clangd_drivers[root]
+  clangd_projects[root] = project
+  return project
+end
+
+-- Whether clangd_sync_cdb() has anything to say about a directory
+local function clangd_describes(dir)
+  if vim.uv.fs_stat(vim.fs.joinpath(dir, clangd_vscode_config)) then
+    return true
+  end
+  for _, glob in ipairs(clangd_cdb_globs) do
+    if next(vim.fn.glob(vim.fs.joinpath(dir, glob), false, true)) then
+      return true
+    end
+  end
+  return false
+end
+
+-- A submodule such as the app one carries a .git and a .clang-format of its
+-- own, so vim.fs.root() stops there and the superproject database, the only one
+-- that knows how its sources are compiled, never reaches them. Climb to the
+-- nearest root that describes a build, and keep the innermost one otherwise.
+local function clangd_root_dir(bufnr, on_dir)
+  local root = vim.fs.root(bufnr, clangd_root_markers)
+  local dir = root
+  while dir and dir ~= "/" do
+    if clangd_describes(dir) then
+      root = dir
+      break
+    end
+    dir = vim.fs.root(vim.fs.dirname(dir), clangd_root_markers)
+  end
+  on_dir(root)
 end
 
 vim.lsp.config("clangd", {
-  -- vim.fs.root() tries the markers in order, so the project-defining ones must
-  -- come first: a global ~/.clang-format would otherwise make $HOME the root
-  root_markers = {
-    ".clangd",
-    "compile_commands.json",
-    "compile_flags.txt",
-    ".git",
-    ".clang-tidy",
-    ".clang-format",
-    "configure.ac",
-  },
+  root_dir = clangd_root_dir,
   cmd = function(dispatchers, config)
     local cmd = { "clangd", "--background-index", "--clang-tidy" }
-    local cdb_dir, drivers = clangd_sync_cdb(config.root_dir)
-    if cdb_dir then
-      table.insert(cmd, "--compile-commands-dir=" .. cdb_dir)
-      if drivers ~= "" then
-        table.insert(cmd, "--query-driver=" .. drivers)
+    local project = clangd_sync_cdb(config.root_dir)
+    if project then
+      table.insert(cmd, "--compile-commands-dir=" .. project.dir)
+      if project.drivers ~= "" then
+        table.insert(cmd, "--query-driver=" .. project.drivers)
       end
     end
     return vim.lsp.rpc.start(cmd, dispatchers, {

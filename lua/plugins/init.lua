@@ -19,6 +19,7 @@ vim.pack.add({
   "https://github.com/christoomey/vim-tmux-navigator",
   "https://github.com/chrisbra/Recover.vim",
   "https://github.com/minigian/juan-logs.nvim",
+  "https://github.com/3rd/image.nvim",
 })
 
 require("plugins.colorscheme")
@@ -31,3 +32,5 @@ require("plugins.claudecode")
 require("plugins.harpoon")
 require("plugins.undotree")
 require("plugins.whichkey")
+require("plugins.image")
+require("plugins.teleplot")

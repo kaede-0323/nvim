@@ -8,7 +8,7 @@ vim.api.nvim_create_autocmd("TermOpen", {
     vim.opt_local.relativenumber = false
     vim.opt_local.signcolumn = "no"
     vim.opt_local.cursorline = false
-    vim.opt_local.colorcolumn = ""
+--    vim.opt_local.colorcolumn = ""
     vim.cmd.startinsert()
   end,
 })
