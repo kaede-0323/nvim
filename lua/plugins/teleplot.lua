@@ -10,13 +10,13 @@ require("editor.teleplot").setup({
   redraw_interval_ms = 20,
   -- "auto", "image", "sixel" or "unicode"; auto never picks sixel on its own
   renderer = "sixel",
-  plot_height = 10,
+  plot_height = 13,
   -- Bind the socket at startup rather than on the first :Teleplot
   autostart = false,
   undo_levels = 15,
   -- Used until the terminal answers the cell size query
-  sixel_cell_width = 10,
-  sixel_cell_height = 20,
+  sixel_cell_width = 8,
+  sixel_cell_height = 18,
 })
 
 vim.keymap.set("n", "<leader>tp", "<cmd>Teleplot<cr>", { desc = "Toggle Teleplot dashboard" })
