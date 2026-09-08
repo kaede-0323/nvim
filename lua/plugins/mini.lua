@@ -39,4 +39,8 @@ require("mini.statusline").setup({})
 require("mini.extra").setup({})
 
 -- See :help MiniSnippets.config
-require("mini.snippets").setup({})
+-- Reads snippets/<lang>.json and snippets/<lang>/**/*.json from 'runtimepath'
+local gen_loader = require("mini.snippets").gen_loader
+require("mini.snippets").setup({
+  snippets = { gen_loader.from_lang() },
+})

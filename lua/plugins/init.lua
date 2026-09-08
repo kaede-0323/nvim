@@ -17,6 +17,7 @@ vim.pack.add({
   { src = "https://github.com/ThePrimeagen/harpoon", version = "harpoon2" },
   "https://github.com/mbbill/undotree",
   "https://github.com/christoomey/vim-tmux-navigator",
+  "https://github.com/hiasr/vim-zellij-navigator.nvim",
   "https://github.com/chrisbra/Recover.vim",
   "https://github.com/minigian/juan-logs.nvim",
   "https://github.com/3rd/image.nvim",
@@ -34,3 +35,4 @@ require("plugins.undotree")
 require("plugins.whichkey")
 require("plugins.image")
 require("plugins.teleplot")
+require("plugins.zellij-navigator")

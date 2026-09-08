@@ -1,6 +1,7 @@
 -- Basic clipboard interaction
 
 vim.keymap.set({ "n", "x" }, "gy", '"+y', { desc = "Copy to clipboard" })
+vim.keymap.set({ "n", "x" }, "gd", '"+d', { desc = "Cut to clipboard" })
 vim.keymap.set({ "n", "x" }, "gp", '"+p', { desc = "Paste clipboard content" })
 
 -- Basic window interaction
