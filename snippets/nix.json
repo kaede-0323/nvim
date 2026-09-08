@@ -1,0 +1,26 @@
+{
+  "flake": {
+    "prefix": "flake",
+    "desc": "Nix flake with a devShell",
+    "body": [
+      "{",
+      "  description = \"${1:project}\";",
+      "",
+      "  inputs = {",
+      "    nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";",
+      "  };",
+      "",
+      "  outputs = {nixpkgs, ...}: let",
+      "    system = \"x86_64-linux\";",
+      "    pkgs = import nixpkgs {inherit system;};",
+      "  in {",
+      "    devShells.\\${system}.default = pkgs.mkShell {",
+      "      packages = with pkgs; [",
+      "        ${2:gcc}",
+      "      ];",
+      "    };",
+      "  };",
+      "}$0"
+    ]
+  }
+}
