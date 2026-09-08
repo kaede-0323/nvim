@@ -28,7 +28,7 @@ local function ring_push(ring, item)
 end
 
 local function path_new()
-  return { count = 0, items = {} }
+  return { unbounded = true, count = 0, items = {} }
 end
 
 local function path_push(path, item)
@@ -107,7 +107,18 @@ function M.apply(events)
         M.series[event.name] = series
         M.order[#M.order + 1] = event.name
       end
-      series.kind = event.series_kind
+      -- An XY series is a path, not a sampled time history. Some senders put
+      -- the `xy` flag only on their first packet, so a later packet without
+      -- that flag must not turn an established path back into a ring buffer.
+      -- The other direction is an explicit upgrade and starts a new path,
+      -- because time samples cannot be interpreted as XY coordinates.
+      if event.series_kind == "xy" and series.kind ~= "xy" then
+        series.kind = "xy"
+        series.points = points_new(series.kind)
+        series.latest = nil
+      elseif series.kind ~= "xy" then
+        series.kind = "time"
+      end
       series.unit = event.unit or series.unit
       series.plotted = event.plotted
       if event.clear then
@@ -115,10 +126,10 @@ function M.apply(events)
         series.latest = nil
       end
       for _, point in ipairs(event.points) do
-        if series.points.head then
-          ring_push(series.points, point)
-        else
+        if series.points.unbounded then
           path_push(series.points, point)
+        else
+          ring_push(series.points, point)
         end
         series.latest = point
       end

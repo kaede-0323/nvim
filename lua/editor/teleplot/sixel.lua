@@ -224,7 +224,12 @@ function M.encode(canvas)
         end
       end
     end
-    out[#out + 1] = "-"
+    -- `-` advances the terminal to the next sixel band. Sending it after the
+    -- final band can advance into the next text row and scroll the screen when
+    -- a plot reaches the bottom, making the image appear above its origin.
+    if top + BAND < height then
+      out[#out + 1] = "-"
+    end
   end
 
   out[#out + 1] = ST
@@ -266,14 +271,19 @@ function M.render(key, canvas, geometry)
   local left, top = pane_offset()
   local row = origin[1] + geometry.y + top
   local column = origin[2] + geometry.x + left
+  local rows = math.ceil(canvas.height / state.cell.height)
+  local cols = math.ceil(canvas.width / state.cell.width)
 
-  -- Repainting an identical plot at the same place only costs a flicker
+  -- Repainting an identical plot at the same place costs nothing. A range
+  -- change normally keeps its cell rectangle, but a terminal resize or a cell
+  -- measurement arriving late can change that rectangle. Remove the prior
+  -- rectangle in that case so bands outside the replacement cannot survive.
   local painted = state.painted[key]
   if painted then
     if painted.row == row and painted.column == column and painted.sequence == sequence then
       return true
     end
-    if painted.row ~= row or painted.column ~= column then
+    if painted.row ~= row or painted.column ~= column or painted.rows ~= rows or painted.cols ~= cols then
       erase_rect(painted)
     end
   end
@@ -283,8 +293,8 @@ function M.render(key, canvas, geometry)
     row = row,
     column = column,
     sequence = sequence,
-    rows = math.ceil(canvas.height / state.cell.height),
-    cols = math.ceil(canvas.width / state.cell.width),
+    rows = rows,
+    cols = cols,
   }
   return true
 end
