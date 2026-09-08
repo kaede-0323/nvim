@@ -1,6 +1,8 @@
--- Bounded history for every variable the receiver has seen. Points live in a
--- ring buffer so that a firmware sending at kilohertz rates costs a constant
--- amount of memory and no reallocation per point.
+-- History for every variable the receiver has seen. A time series lives in a
+-- ring buffer, so that a firmware sending at kilohertz rates costs a constant
+-- amount of memory and no reallocation per point. A 2D series keeps every
+-- point instead: its plot is autoscaled to the points it holds, so dropping
+-- the oldest as a new one arrives would slide the view rather than widen it.
 
 local M = {}
 
@@ -25,12 +27,24 @@ local function ring_push(ring, item)
   end
 end
 
+local function path_new()
+  return { unbounded = true, count = 0, items = {} }
+end
+
+local function path_push(path, item)
+  path.count = path.count + 1
+  path.items[path.count] = item
+end
+
 local function ring_at(ring, index)
+  if not ring.head then
+    return ring.items[index]
+  end
   local first = (ring.head - ring.count) % ring.cap
   return ring.items[(first + index - 1) % ring.cap + 1]
 end
 
---- Iterates the ring from oldest to newest.
+--- Iterates a history from oldest to newest, whichever buffer holds it.
 local function ring_iter(ring)
   local index = 0
   return function()
@@ -43,13 +57,21 @@ end
 
 M.ring_iter = ring_iter
 
+--- The buffer a series of this kind keeps its points in.
+local function points_new(kind)
+  if kind == "xy" then
+    return path_new()
+  end
+  return ring_new(opts.max_points)
+end
+
 local function new_series(name, kind)
   return {
     name = name,
     kind = kind,
     unit = nil,
     plotted = true,
-    points = ring_new(opts.max_points),
+    points = points_new(kind),
     latest = nil,
   }
 end
@@ -85,15 +107,30 @@ function M.apply(events)
         M.series[event.name] = series
         M.order[#M.order + 1] = event.name
       end
-      series.kind = event.series_kind
+      -- An XY series is a path, not a sampled time history. Some senders put
+      -- the `xy` flag only on their first packet, so a later packet without
+      -- that flag must not turn an established path back into a ring buffer.
+      -- The other direction is an explicit upgrade and starts a new path,
+      -- because time samples cannot be interpreted as XY coordinates.
+      if event.series_kind == "xy" and series.kind ~= "xy" then
+        series.kind = "xy"
+        series.points = points_new(series.kind)
+        series.latest = nil
+      elseif series.kind ~= "xy" then
+        series.kind = "time"
+      end
       series.unit = event.unit or series.unit
       series.plotted = event.plotted
       if event.clear then
-        series.points = ring_new(opts.max_points)
+        series.points = points_new(series.kind)
         series.latest = nil
       end
       for _, point in ipairs(event.points) do
-        ring_push(series.points, point)
+        if series.points.unbounded then
+          path_push(series.points, point)
+        else
+          ring_push(series.points, point)
+        end
         series.latest = point
       end
       changed = true
@@ -145,7 +182,7 @@ end
 function M.clear(name)
   local series = M.series[name]
   if series then
-    series.points = ring_new(opts.max_points)
+    series.points = points_new(series.kind)
     series.latest = nil
   end
 end
